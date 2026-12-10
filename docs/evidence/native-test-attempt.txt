@@ -1,0 +1,21 @@
+gui_smoke (unittest.loader._FailedTest.gui_smoke) ... ERROR
+
+======================================================================
+ERROR: gui_smoke (unittest.loader._FailedTest.gui_smoke)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: gui_smoke
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/unittest/loader.py", line 396, in _find_test_path
+    module = self._get_module_from_name(name)
+  File "/usr/lib/python3.13/unittest/loader.py", line 339, in _get_module_from_name
+    __import__(name)
+    ~~~~~~~~~~^^^^^^
+  File "/mnt/data/feather-0.1.0/tests/gui_smoke.py", line 13, in <module>
+    import gi
+ModuleNotFoundError: No module named 'gi'
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (errors=1)

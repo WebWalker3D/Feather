@@ -1,0 +1,4 @@
+# Feather browser responsiveness
+User requested browser speed, explicitly excluding load times. Improve native UI processing without new dependencies, more live tabs, or changes to caching/network/security policy. Coalesce toolbar refreshes within a main-loop turn, preserve typed text when Gtk.Entry's internal text child owns focus, suppress history queries for tab-selection address changes, and reuse engine-wide settings now that no site mutates them. Existing synchronous selection updates remain immediate. Pending refresh work must be cancelled on shutdown.
+
+Approaches: remove redundant native work (selected, low memory impact); changing page caches is out of scope; adding worker processes is disproportionate. Verify with actual GTK tests and same-machine before/after synthetic notification and tab-switch timings, without claiming faster page loads.

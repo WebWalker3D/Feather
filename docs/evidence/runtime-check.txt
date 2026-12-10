@@ -1,0 +1,3 @@
+Feather 0.1.0; system Python 3.13.5
+Runtime not ready: No module named 'gi'
+On Fedora: sudo dnf install python3-gobject gtk4 libadwaita webkitgtk6.0
