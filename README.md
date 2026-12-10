@@ -207,6 +207,4 @@ See `docs/SOURCES.md` for API references, `docs/REVIEW.md` for the implementatio
 ## License
 
 Feather is published under the [Common Public Attribution License 1.0](LICENSE).
-The [MIT notice from the original Feather 0.1.0 release](LICENSE-MIT) is retained
-for that source. Fedora and the separately installed dependencies carry their
-own licenses.
+Fedora and the separately installed dependencies carry their own licenses.
