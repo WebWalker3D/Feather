@@ -50,3 +50,49 @@ jobs:
         run: |
           export FEATHER_QL_PYTHON="$RUNNER_TEMP/feather-ql/bin/python"
           xvfb-run -a dbus-run-session -- /usr/bin/python3 -m unittest discover -s tests -p ql_browser_smoke.py -v
+
+  qldns:
+    name: Native QLdns discovery and content
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/qldns-target
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: WebWalker3D/QLdns-server
+          ref: a3bfd5289e5569f55ceeac396c30883631b48ff3
+          path: .ci/qldns-server
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: WebWalker3D/QLdns-client
+          ref: ece014d926434b35cac86cfdae3c896b00537f3b
+          path: .ci/qldns-client
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build pinned native QLdns applications
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          cargo +1.100.1 build --locked --manifest-path .ci/qldns-server/Cargo.toml
+          cargo +1.100.1 build --locked --manifest-path .ci/qldns-client/Cargo.toml
+      - name: Install optional QCS runtime
+        run: |
+          python -m venv "$RUNNER_TEMP/qldns-qcs"
+          "$RUNNER_TEMP/qldns-qcs/bin/python" -m pip install -r requirements-ql.txt
+      - name: Resolve and load content through native client stdio
+        env:
+          QLDNS_SERVER: ${{ runner.temp }}/qldns-target/debug/qldns-server
+          QLDNS_CLIENT: ${{ runner.temp }}/qldns-target/debug/qldns-client
+          QLDNS_IPC: stdio
+        run: '"$RUNNER_TEMP/qldns-qcs/bin/python" tests/qldns_loopback.py -v'
+      - name: Resolve and load content through native Unix daemon
+        env:
+          QLDNS_SERVER: ${{ runner.temp }}/qldns-target/debug/qldns-server
+          QLDNS_CLIENT: ${{ runner.temp }}/qldns-target/debug/qldns-client
+          QLDNS_IPC: socket
+        run: '"$RUNNER_TEMP/qldns-qcs/bin/python" tests/qldns_loopback.py -v'

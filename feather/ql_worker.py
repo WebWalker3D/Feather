@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import ipaddress
 import json
 import math
@@ -19,6 +20,7 @@ import socket
 import stat
 import sys
 import time
+from types import SimpleNamespace
 
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -140,6 +142,7 @@ class SiteSession:
         if self.connection is None:
             self.open(remaining())
         try:
+            self.check_dispatch()
             status, headers, data = self.client.request(message['target'],
                 method=message['method'], body=body, fields=fields, timeout=remaining())
             self.count += 1
@@ -154,6 +157,10 @@ class SiteSession:
             # resubmitted, even if no verified response arrived.
             self.close()
             raise
+
+    def check_dispatch(self):
+        """Static local pins have no resolver lease."""
+
 
     def close(self):
         connection, sock = self.connection, self.sock
@@ -170,6 +177,89 @@ class SiteSession:
                 connection.release()
         if sock is not None:
             sock.close()
+
+
+class ResolvedSiteSession(SiteSession):
+    """QCS session from an authenticated record and a locally selected identity.
+
+Only the fixed app-owned sibling module is loaded here. Python remains isolated
+from user site directories; a resolver record never chooses an import or path.
+"""
+    def __init__(self, identity, authority, startup):
+        if (not isinstance(startup, dict) or set(startup) != {'record', 'valid_until'}
+                or type(startup['valid_until']) not in (int, float)
+                or not math.isfinite(startup['valid_until'])):
+            raise ValueError('Invalid QLdns worker startup')
+        spec = importlib.util.spec_from_file_location('feather_qldns_boundary',
+                                                      Path(__file__).with_name('qldns.py'))
+        boundary = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(boundary)
+        request = {'version': 1, 'id': '0' * 32, 'authority': authority}
+        record = startup['record']
+        if not isinstance(record, dict):
+            raise ValueError('Invalid resolved service record')
+        boundary.validate_response({**request, 'status': 'ok', 'ttl': record.get('ttl'),
+                                    'serial': 1, 'record': record}, request)
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
+        from quantum_leap import session
+        from quantum_leap.files import read_regular, read_pin
+        from qcs.client import Client
+        from qcs.protocol import Profile
+        fields = record['profile']
+        profile = Profile(authority, fields['service'], bytes.fromhex(fields['scope_id']),
+                          max_body=fields['max_body'], max_active=fields['max_active'],
+                          deadline_ms=fields['deadline_ms'])
+        self.Client, self.session = Client, session
+        self.PrivateKey, self.PublicKey = MLDSA65PrivateKey, MLDSA65PublicKey
+        self.read_regular, self.read_pin = read_regular, read_pin
+        self.path, self.authority = Path(identity), authority
+        self.pin = base64.b64decode(record['server_public_key'], validate=True)
+        self.endpoints = record['endpoints']
+        self.valid_until = startup['valid_until']
+        self.cfg = SimpleNamespace(profile=profile, timeout=min(30.0, profile.deadline_ms / 1000),
+                                   crypto_suite=2, bind='0.0.0.0', port=1)
+        self.sock = self.connection = self.client = None
+        self.fingerprint = None
+        self.count = 0
+        self.last_used = time.monotonic()
+        self.refresh()
+
+    def refresh(self):
+        self.check_dispatch()
+        seed = self.read_regular(str(self.path), 32, secret=True)
+        identity = self.PrivateKey.from_seed_bytes(seed)
+        peer = self.PublicKey.from_public_bytes(self.pin)
+        if identity.public_key().public_bytes_raw() == self.pin:
+            raise ValueError('QL client and server must use distinct identities')
+        fingerprint = (seed, self.pin)
+        if fingerprint != self.fingerprint:
+            self.close()
+            self.identity, self.peer = identity, peer
+            self.fingerprint = fingerprint
+        self.idle_seconds = min(10.0, self.cfg.timeout / 2)
+
+    def check_dispatch(self):
+        if time.monotonic() >= self.valid_until:
+            raise ValueError('QLdns route expired before content dispatch; resolve again')
+
+    def open(self, timeout):
+        deadline = min(time.monotonic() + timeout, self.valid_until)
+        error = None
+        for index, endpoint in enumerate(self.endpoints):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.host = ipaddress.ip_address(endpoint['address'])
+            self.cfg.bind = '::' if self.host.version == 6 else '0.0.0.0'
+            self.cfg.port = endpoint['port']
+            try:
+                super().open(remaining / (len(self.endpoints) - index))
+                return
+            except (OSError, ValueError, RuntimeError) as failure:
+                # This retries only a handshake. No content request has been
+                # submitted, so endpoint failover cannot duplicate a write.
+                error = failure
+        raise ValueError(f'No QLdns endpoint completed an authenticated handshake: {error}')
 
 
 def _messages(site):
@@ -201,8 +291,11 @@ def _messages(site):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--host', required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--config')
+    source.add_argument('--resolved', action='store_true')
+    parser.add_argument('--host')
+    parser.add_argument('--identity')
     parser.add_argument('--authority', required=True)
     args = parser.parse_args(argv)
     site = None
@@ -210,7 +303,18 @@ def main(argv=None):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
     try:
-        site = SiteSession(args.config, args.host, args.authority)
+        if args.resolved:
+            if not args.identity or args.host:
+                raise ValueError('Resolved sites require one local identity')
+            raw = sys.stdin.buffer.readline(32769)
+            if len(raw) > 32768 or not raw.endswith(b'\n'):
+                raise ValueError('Invalid or oversized QLdns worker startup')
+            site = ResolvedSiteSession(args.identity, args.authority,
+                                       json.loads(raw, object_pairs_hook=_unique))
+        else:
+            if not args.host or args.identity:
+                raise ValueError('Pinned sites require a configured endpoint')
+            site = SiteSession(args.config, args.host, args.authority)
         _emit({'ready': True, 'timeout': site.cfg.timeout, 'max_body': site.cfg.profile.max_body})
     except (OSError, ValueError, RuntimeError, ImportError) as error:
         _emit({'ready': False, 'error': _error(error)})

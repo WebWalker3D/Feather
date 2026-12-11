@@ -72,9 +72,12 @@ a verified Quantum Leap peer separately from a TLS certificate. Requests run
 outside the GTK thread and complete only after QLHttp verifies the response.
 
 The current QCS protocol uses explicitly pinned client/server identities.
-Feather's local site registry maps a logical QL address to a numeric endpoint and
-the matching `client.toml`; it does not implement QLDNS or automatically enroll
-unknown sites. This first integration restricts QL resources and form/fetch
+Feather can resolve QL names through the native **QLdns-client**, using its local
+Unix socket or bounded standard-input/output RPC mode. QLdns supplies the
+authenticated endpoint, server pin and QLH1 profile; the browser's client
+identity stays in local configuration. Explicit `client.toml` site routes also
+remain available and take precedence. QCS still needs to admit that client
+identity. This integration restricts QL resources and form/fetch
 requests to their own browser origin. HTTP cookie login compatibility,
 subresource redirects, streaming APIs and arbitrary public QL browsing are not
 claimed. Full setup, supported redirects, testing and limits are documented in

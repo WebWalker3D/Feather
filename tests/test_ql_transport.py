@@ -305,6 +305,25 @@ for line in sys.stdin:
         self.assertEqual(len(errors), 1)
         self.assertEqual(self.worker.counter, 1)
 
+    def test_resolved_route_expiring_in_queue_prevents_content_dispatch(self):
+        errors = []
+        self.worker.valid_until = time.monotonic() + .03
+        self.worker.lock.acquire()
+        def request():
+            try:
+                self.worker.request('/echo', 'POST', (), b'never send')
+            except QLError as error:
+                errors.append(error)
+        thread = threading.Thread(target=request)
+        thread.start()
+        time.sleep(.05)
+        self.worker.lock.release()
+        thread.join(1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('route expired', str(errors[0]))
+        self.assertEqual(self.worker.counter, 1)
+        self.assertIsNone(self.worker.process.poll())
+
     def test_external_deadline_expires_while_public_request_waits_for_origin(self):
         registry = self.root / 'sites.json'
         registry.write_text(json.dumps({'python': sys.executable, 'sites': {

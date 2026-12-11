@@ -7,6 +7,7 @@ threads. The local registry selects executables and trust, never a webpage.
 from __future__ import annotations
 
 import base64
+import copy
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -209,7 +210,8 @@ def _unique_object(pairs):
 
 
 class _Worker:
-    def __init__(self, python: str, config: Path, host: str, authority: str, *, deadline=None):
+    def __init__(self, python: str, config: Path | None, host: str | None, authority: str, *,
+                 deadline=None, resolved_record=None, identity=None, valid_until=None):
         self.lock = threading.Lock()
         self.process = None
         self.buffer = bytearray()
@@ -217,8 +219,13 @@ class _Worker:
         self.timeout = 30.0
         self.max_body = MAX_BODY_BYTES
         self._closed = False
-        self._arguments = [python, '-I', '-u', str(_WORKER_PATH), '--config', str(config),
-                           '--host', host, '--authority', authority]
+        self.valid_until = valid_until
+        self._resolved_record = resolved_record
+        self._arguments = [python, '-I', '-u', str(_WORKER_PATH), '--authority', authority]
+        if resolved_record is None:
+            self._arguments += ['--config', str(config), '--host', host]
+        else:
+            self._arguments += ['--resolved', '--identity', str(identity)]
 
     def _start(self, deadline):
         try:
@@ -231,6 +238,8 @@ class _Worker:
                 raise QLError('QL transport was closed during runtime startup')
             os.set_blocking(self.process.stdin.fileno(), False)
             os.set_blocking(self.process.stdout.fileno(), False)
+            if self._resolved_record is not None:
+                self._write({'record': self._resolved_record, 'valid_until': self.valid_until}, deadline)
             ready = self._read(min(deadline, time.monotonic() + 15))
             if not isinstance(ready, dict) or ready.get('ready') is not True:
                 message = ready.get('error') if isinstance(ready, dict) else None
@@ -303,10 +312,14 @@ class _Worker:
                 raise _QueueTimeout('QL request expired before dispatch')
             if self._closed:
                 raise QLError('QL session was closed before this request was dispatched')
+            if self.valid_until is not None and time.monotonic() >= self.valid_until:
+                raise _QueueTimeout('QLdns route expired before dispatch; resolve again for a new request')
             if self.process is None:
                 self._start(deadline)
             if self._closed:
                 raise QLError('QL session was closed before this request was dispatched')
+            if self.valid_until is not None and time.monotonic() >= self.valid_until:
+                raise _QueueTimeout('QLdns route expired during runtime startup before dispatch')
             if len(body) > self.max_body:
                 raise QLError('Request body exceeds this QL site\'s configured limit')
             self.counter += 1
@@ -355,6 +368,8 @@ class QLTransport:
         self._users = {}
         self._recent = {}
         self._registry = None
+        self._resolver_records = {}
+        self._resolver_expiry = {}
         self._closed = False
 
     def _load_registry(self):
@@ -371,13 +386,13 @@ class QLTransport:
             registry = json.loads(raw, object_pairs_hook=_unique_object)
         except (OSError, ValueError, UnicodeError, RecursionError) as error:
             raise QLError(f'Cannot read QL sites configuration {self.config_path}: {error}') from error
-        if not isinstance(registry, dict) or set(registry) - {'python', 'sites'}:
-            raise QLError('QL configuration requires a sites object and an optional python path')
+        if not isinstance(registry, dict) or set(registry) - {'python', 'sites', 'qldns'}:
+            raise QLError('QL configuration requires sites and/or qldns and an optional python path')
         python = registry.get('python', sys.executable)
         if (not isinstance(python, str) or not Path(python).is_absolute()
                 or not Path(python).is_file() or not os.access(python, os.X_OK)):
             raise QLError('QL python must be an absolute executable path to the optional runtime')
-        sites = registry.get('sites')
+        sites = registry.get('sites', {} if 'qldns' in registry else None)
         if not isinstance(sites, dict) or len(sites) > 64:
             raise QLError('QL sites must be an object with at most 64 configured authorities')
         routes = {}
@@ -398,7 +413,22 @@ class QLTransport:
             if not path.is_absolute():
                 path = self.config_path.parent / path
             routes[authority] = (python, path.absolute(), host, authority)
-        return routes
+        resolver = None
+        if 'qldns' in registry:
+            settings = registry['qldns']
+            if (not isinstance(settings, dict) or set(settings) not in
+                    ({'socket', 'identity'}, {'client', 'config', 'identity'})):
+                raise QLError('QLdns requires local socket+identity or client+config+identity paths')
+            paths = []
+            names = ('socket', 'identity') if 'socket' in settings else ('client', 'identity', 'config')
+            for name in names:
+                value = settings[name]
+                if (not isinstance(value, str) or not value or '\x00' in value
+                        or not Path(value).is_absolute()):
+                    raise QLError(f'QLdns {name} must be an absolute local path')
+                paths.append(Path(value))
+            resolver = (paths[0], paths[1], python, paths[2] if len(paths) == 3 else None)
+        return routes, resolver
 
     def request(self, uri: str, method='GET', headers=(), body=b'', *,
                 deadline: float | None = None) -> QLResponse:
@@ -426,15 +456,41 @@ class QLTransport:
                 raise _QueueTimeout('QL request expired before dispatch')
             # Read on use so local trust changes invalidate a worker before
             # the next request. Ordinary browsing never reads this file.
-            routes = self._load_registry()
-            if routes != self._registry:
+            registry = self._load_registry()
+            routes, resolver = registry
+            if registry != self._registry:
                 for worker in self._workers.values():
                     worker.close()
                 self._workers.clear()
                 self._users.clear()
                 self._recent.clear()
-                self._registry = routes
-            if authority not in routes:
+                self._resolver_records.clear()
+                self._resolver_expiry.clear()
+                self._registry = registry
+            resolved_record = None
+            expires = None
+            if authority not in routes and resolver is not None:
+                from . import qldns
+                started = time.monotonic()
+                try:
+                    result = qldns.resolve(resolver[0], authority, deadline, config=resolver[3])
+                except (OSError, ValueError) as error:
+                    raise QLError(f'Cannot resolve QL site: {error}') from error
+                resolved_record = result['record']
+                expires = started + result['ttl']
+                previous = self._resolver_records.get(authority)
+                expired = self._resolver_expiry.get(authority, 0) <= time.monotonic()
+                worker = self._workers.get(authority)
+                if worker is not None and (previous != resolved_record or expired):
+                    if self._users.get(authority, 0):
+                        raise _QueueTimeout('QLdns route changed or expired while a previous request was active; retry after it finishes')
+                    self._workers.pop(authority).close()
+                    self._users.pop(authority, None)
+                    self._recent.pop(authority, None)
+                elif worker is not None:
+                    expires = min(expires, self._resolver_expiry[authority])
+                    worker.valid_until = expires
+            elif authority not in routes:
                 raise QLError(f'No trusted QL site is configured for {authority}; add its client configuration to {self.config_path}')
             worker = self._workers.get(authority)
             if worker is None:
@@ -446,8 +502,18 @@ class QLTransport:
                     self._workers.pop(oldest).close()
                     self._users.pop(oldest, None)
                     self._recent.pop(oldest, None)
-                worker = _Worker(*routes[authority], deadline=deadline)
+                    self._resolver_records.pop(oldest, None)
+                    self._resolver_expiry.pop(oldest, None)
+                if resolved_record is None:
+                    worker = _Worker(*routes[authority], deadline=deadline)
+                else:
+                    worker = _Worker(resolver[2], None, None, authority, deadline=deadline,
+                                     resolved_record=resolved_record, identity=resolver[1],
+                                     valid_until=expires)
                 self._workers[authority] = worker
+            if resolved_record is not None:
+                self._resolver_records[authority] = copy.deepcopy(resolved_record)
+                self._resolver_expiry[authority] = expires
             self._users[authority] = self._users.get(authority, 0) + 1
         finally:
             self._lock.release()
@@ -463,6 +529,8 @@ class QLTransport:
                     self._workers.pop(authority)
                     self._users.pop(authority, None)
                     self._recent.pop(authority, None)
+                    self._resolver_records.pop(authority, None)
+                    self._resolver_expiry.pop(authority, None)
             worker.close()
             raise
         finally:
@@ -478,5 +546,7 @@ class QLTransport:
             self._workers.clear()
             self._users.clear()
             self._recent.clear()
+            self._resolver_records.clear()
+            self._resolver_expiry.clear()
         for worker in workers:
             worker.close()
