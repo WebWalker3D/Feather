@@ -29,7 +29,16 @@ jobs:
       - name: Install desktop test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-webkit-6.0 xvfb xauth dbus-x11
+          sudo apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-webkit-6.0 xvfb xauth dbus-x11 apparmor-profiles
+      - name: Enable Ubuntu's restricted sandbox-helper profile
+        run: |
+          # Ubuntu's packaged profile permits namespace setup only in bwrap,
+          # then denies capabilities to every executed child. Keep the global
+          # user-namespace restriction and WebKit's own sandbox enabled.
+          # https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007
+          sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          bwrap --unshare-user --ro-bind / / /bin/sh -c 'cat /proc/self/attr/current; grep "^CapEff:" /proc/self/status'
       - name: Native API and adapter checks
         run: |
           /usr/bin/python3 -I launcher.py --check
@@ -40,4 +49,4 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
           export FEATHER_QL_PYTHON="$RUNNER_TEMP/feather-ql/bin/python"
-          dbus-run-session -- xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -p ql_browser_smoke.py -v
+          xvfb-run -a dbus-run-session -- /usr/bin/python3 -m unittest discover -s tests -p ql_browser_smoke.py -v
