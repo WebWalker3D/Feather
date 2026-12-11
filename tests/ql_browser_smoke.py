@@ -220,7 +220,10 @@ class QLBrowserSmoke(unittest.TestCase):
         self.spin_until(lambda: tab.failed or (tab.view is not None
                          and not tab.view.is_loading() and tab.view.get_title() in
                          (title, 'QL assets failed') and (uri is None or tab.view.get_uri() == uri)))
-        self.assertFalse(tab.failed, 'The QL navigation failed in the native browser.')
+        status = tab.container.get_first_child()
+        detail = status.get_description() if hasattr(status, 'get_description') else ''
+        self.assertFalse(tab.failed,
+                         f'The QL navigation failed at {tab.uri!r}: {detail}')
         self.assertEqual(tab.view.get_title(), title)
         self.assertTrue(tab.ql_verified)
         self.assertFalse(tab.tls_verified, 'A QL page must not be labelled as TLS.')
