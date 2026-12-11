@@ -18,10 +18,11 @@ from unittest.mock import patch
 
 import gi
 gi.require_version('Gtk', '4.0')
+gi.require_version('Gdk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('WebKit', '6.0')
 gi.require_version('Soup', '3.0')
-from gi.repository import Gio, GLib, Soup, WebKit
+from gi.repository import Gio, GLib, Gdk, Soup, WebKit
 
 from feather.ql_scheme import QLSchemeHandler, check_request_origin
 from feather.ql_transport import QLError, QLResponse, parse_ql_uri
@@ -79,8 +80,9 @@ class ContextFixture:
 
 class RequestFixture:
     def __init__(self, uri='ql://site.test/index.html', *, method='GET',
-                 headers=(), body=None):
+                 headers=(), body=None, view=None):
         self.uri, self.method = uri, method
+        self.view = view
         self.headers = Soup.MessageHeaders.new(Soup.MessageHeadersType.REQUEST)
         for name, value in headers:
             self.headers.append(name, value)
@@ -101,7 +103,7 @@ class RequestFixture:
         return self.body
 
     def get_web_view(self):
-        return None
+        return self.view
 
     def finish_with_response(self, response):
         self.completions.append(('response', response, threading.get_ident()))
@@ -140,6 +142,15 @@ class TransportFixture:
     def close(self):
         self.closed = True
         self.released.set()
+
+
+class ViewFixture:
+    """Weak-referenceable view identity without launching a renderer."""
+    def __init__(self, navigations=None):
+        self.navigations = [] if navigations is None else navigations
+
+    def load_uri(self, uri):
+        self.navigations.append(uri)
 
 
 class NativeResponseObserver:
@@ -296,6 +307,94 @@ class QLNativeBoundaryTests(unittest.TestCase):
         drain_callbacks()
         self.assertEqual(len(request.completions), 1)
 
+    def test_native_uri_request_does_not_expose_ql_method(self):
+        request = WebKit.URIRequest.new('ql://site.test/form')
+        self.assertIsNone(request.get_http_method())
+
+    def test_verified_response_metadata_is_exact_and_one_shot(self):
+        handler, _ = self.handler(TransportFixture(QLResponse(
+            308, (('location', '/next/'),), b'')))
+        view = ViewFixture()
+        handler.begin_navigation(view)
+        request = RequestFixture('ql://site.test/docs?x=1#part', method='POST', view=view)
+        handler.handle(request)
+        self.assertEqual(self.completed(request)[0], 'response')
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, 'ql://site.test/docs?x=1', 308)
+        method, headers = handler.take_response_metadata(view, request.uri, 308)
+        self.assertEqual(method, 'POST')
+        self.assertEqual(dict(headers)['location'], '/next/')
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, request.uri, 308)
+
+    def test_old_request_cannot_repopulate_new_navigation_metadata(self):
+        handler, transport = self.handler(TransportFixture(hold=True))
+        view = ViewFixture()
+        handler.begin_navigation(view)
+        request = RequestFixture(view=view)
+        handler.handle(request)
+        self.assertTrue(spin_until(transport.entered.is_set))
+        handler.begin_navigation(view)
+        transport.released.set()
+        self.assertEqual(self.completed(request)[0], 'response')
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, request.uri, 200)
+        current = RequestFixture(view=view)
+        handler.handle(current)
+        self.assertEqual(self.completed(current)[0], 'response')
+        self.assertEqual(handler.take_response_metadata(view, current.uri, 200)[0], 'GET')
+
+    def test_duplicate_uri_is_ambiguous_before_second_response_finishes(self):
+        handler, transport = self.handler()
+        view = ViewFixture()
+        handler.begin_navigation(view)
+        first = RequestFixture(view=view)
+        handler.handle(first)
+        self.assertEqual(self.completed(first)[0], 'response')
+        transport.released.clear()
+        transport.response = QLResponse(308, (('location', '/elsewhere'),), b'')
+        second = RequestFixture(view=view)
+        handler.handle(second)
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, first.uri, 200)
+        transport.released.set()
+        self.assertEqual(self.completed(second)[0], 'response')
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, second.uri, 308)
+
+    def test_metadata_overflow_never_evicts_collision_evidence(self):
+        handler, _ = self.handler()
+        handler.MAX_NAVIGATION_RESPONSES = 2
+        view = ViewFixture()
+        handler.begin_navigation(view)
+        for uri in ('ql://site.test/a', 'ql://site.test/b', 'ql://site.test/c'):
+            request = RequestFixture(uri, view=view)
+            handler.handle(request)
+            self.assertEqual(self.completed(request)[0], 'response')
+        for uri in ('ql://site.test/a', 'ql://site.test/c'):
+            with self.assertRaises(ValueError):
+                handler.take_response_metadata(view, uri, 200)
+
+    def test_forgetting_view_and_closing_handler_discard_metadata(self):
+        handler, transport = self.handler(TransportFixture(hold=True))
+        view = ViewFixture()
+        handler.begin_navigation(view)
+        request = RequestFixture(view=view)
+        handler.handle(request)
+        self.assertTrue(spin_until(transport.entered.is_set))
+        handler.forget_view(view)
+        transport.released.set()
+        self.assertEqual(self.completed(request)[0], 'response')
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, request.uri, 200)
+        handler.begin_navigation(view)
+        current = RequestFixture(view=view)
+        handler.handle(current)
+        self.assertEqual(self.completed(current)[0], 'response')
+        handler.close()
+        with self.assertRaises(ValueError):
+            handler.take_response_metadata(view, current.uri, 200)
+
     def test_existing_content_security_policy_is_preserved(self):
         handler, _ = self.handler(TransportFixture(QLResponse(200, (
             ('content-type', 'text/html; charset=utf-8'),
@@ -407,27 +506,39 @@ class QLNativeTabPolicyTests(unittest.TestCase):
     def setUp(self):
         self.navigations = []
         self.errors = []
-        self.view = SimpleNamespace(load_uri=self.navigations.append)
+        self.view = ViewFixture(self.navigations)
+        self.transport = TransportFixture()
+        self.handler = QLSchemeHandler(ContextFixture(), self.transport)
+        self.handler.begin_navigation(self.view)
         self.tab = SimpleNamespace(
             view=self.view, uri='ql://site.test/docs', failed=False,
+            window=SimpleNamespace(engine=SimpleNamespace(ql_handler=self.handler)),
+            dirty=False, post_guard=False,
+            navigation_generation=0,
             ql_redirect_count=0, navigation=NavigationGuard(), update=lambda: None,
             show_error=lambda *args: self.errors.append(args))
 
     def tearDown(self):
+        self.handler.close()
         drain_callbacks()
 
-    def redirect(self, status=308, location='/docs/', method='GET'):
-        headers = Soup.MessageHeaders.new(Soup.MessageHeadersType.RESPONSE)
-        if location is not None:
-            headers.append('location', location)
+    def redirect(self, status=308, location='/docs/', method='GET', capture=True):
+        if capture:
+            headers = () if location is None else (('location', location),)
+            self.transport.response = QLResponse(status, headers, b'')
+            request = RequestFixture('ql://site.test/docs', method=method, view=self.view)
+            self.handler.handle(request)
+            self.assertTrue(spin_until(lambda: request.completions))
+            self.assertEqual(request.completions[0][0], 'response')
         response = SimpleNamespace(
             get_uri=lambda: 'ql://site.test/docs',
             get_status_code=lambda: status,
-            get_http_headers=lambda: headers)
+            get_http_headers=lambda: None)
         decision = SimpleNamespace(
             get_response=lambda: response,
             is_main_frame_main_resource=lambda: True,
-            get_request=lambda: SimpleNamespace(get_http_method=lambda: method),
+            is_mime_type_supported=lambda: True,
+            get_request=lambda: SimpleNamespace(get_http_method=lambda: None),
             ignore=lambda: None)
         return BrowserTab._policy(self.tab, self.view, decision, WebKit.PolicyDecisionType.RESPONSE)
 
@@ -463,6 +574,43 @@ class QLNativeTabPolicyTests(unittest.TestCase):
         drain_callbacks()
         self.assertEqual(self.navigations, [])
         self.assertEqual(self.tab.uri, 'https://example.com/')
+
+    def test_deferred_redirect_does_not_replace_new_provisional_navigation(self):
+        self.assertTrue(self.redirect())
+        BrowserTab._load_changed(self.tab, self.view, WebKit.LoadEvent.STARTED)
+        drain_callbacks()
+        self.assertEqual(self.navigations, [])
+
+    def test_missing_verified_metadata_cannot_follow_redirect(self):
+        self.assertTrue(self.redirect(capture=False))
+        drain_callbacks()
+        self.assertEqual(self.navigations, [])
+        self.assertEqual(len(self.errors), 1)
+
+    def test_nonredirect_post_response_retains_edit_protection(self):
+        self.assertFalse(self.redirect(status=200, location=None, method='POST'))
+        self.assertTrue(self.tab.post_guard)
+        self.assertTrue(self.tab.dirty)
+        self.assertEqual(self.errors, [])
+
+    def test_unknown_method_ql_form_with_control_never_becomes_get_tab(self):
+        self.tab.window.new_tab = lambda *args, **kwargs: self.navigations.append(args[0])
+        ignored = []
+        action = SimpleNamespace(
+            get_request=lambda: SimpleNamespace(get_uri=lambda: 'ql://site.test/form',
+                                                get_http_method=lambda: None),
+            is_user_gesture=lambda: True,
+            get_navigation_type=lambda: WebKit.NavigationType.FORM_SUBMITTED,
+            get_modifiers=lambda: Gdk.ModifierType.CONTROL_MASK,
+            get_mouse_button=lambda: 1)
+        decision = SimpleNamespace(get_navigation_action=lambda: action,
+                                   ignore=lambda: ignored.append(True))
+        self.assertFalse(BrowserTab._policy(self.tab, self.view, decision,
+                                           WebKit.PolicyDecisionType.NAVIGATION_ACTION))
+        self.assertTrue(self.tab.post_guard)
+        self.assertTrue(self.tab.dirty)
+        self.assertEqual(self.navigations, [])
+        self.assertEqual(ignored, [])
 
 
 if __name__ == '__main__':

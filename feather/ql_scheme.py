@@ -12,6 +12,7 @@ from itertools import count
 import re
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
+from weakref import WeakKeyDictionary, ref
 
 
 # Each response adds this as a separate policy, intersecting any policy the site
@@ -117,6 +118,7 @@ class QLSchemeHandler:
     """Bounded asynchronous adapter registered once for each browser context."""
     MAX_PENDING = 64
     MAX_BUFFERED_UPLOADS = 32 * 1024 * 1024
+    MAX_NAVIGATION_RESPONSES = 64
     READ_SIZE = 64 * 1024
 
     def __init__(self, context, transport):
@@ -129,6 +131,7 @@ class QLSchemeHandler:
         self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='feather-ql')
         self.pending = {}
         self.request_tokens = count(1)
+        self.navigation_epochs = WeakKeyDictionary()
         self.buffered_uploads = 0
         self.closed = False
         security = context.get_security_manager()
@@ -136,6 +139,66 @@ class QLSchemeHandler:
         security.register_uri_scheme_as_cors_enabled('ql')
         security.register_uri_scheme_as_display_isolated('ql')
         context.register_uri_scheme('ql', self.handle, None)
+
+    def begin_navigation(self, view):
+        """Fence response metadata from the previous provisional document."""
+        if not self.closed:
+            self.navigation_epochs[view] = dict(arrivals={}, responses={}, overflow=False)
+
+    def forget_view(self, view):
+        self.navigation_epochs.pop(view, None)
+
+    def _capture_navigation(self, view, uri):
+        if view is None:
+            return None
+        if view not in self.navigation_epochs:
+            self.begin_navigation(view)
+        epoch = self.navigation_epochs[view]
+        if epoch['overflow']:
+            return epoch
+        arrivals = epoch['arrivals']
+        if uri in arrivals:
+            # A same-URL subresource and document cannot be distinguished by
+            # URIResponse. Keep the ambiguity even after either one completes.
+            arrivals[uri] = 2
+            for key in tuple(epoch['responses']):
+                if key[0] == uri:
+                    del epoch['responses'][key]
+        elif len(arrivals) >= self.MAX_NAVIGATION_RESPONSES:
+            # Evicting an entry could turn two candidates into a false singleton.
+            # Drop data but retain a fail-closed overflow marker for this epoch.
+            epoch['overflow'] = True
+            arrivals.clear()
+            epoch['responses'].clear()
+        else:
+            arrivals[uri] = 1
+        return epoch
+
+    def _record_response_metadata(self, state, status, headers):
+        view = state['view']() if state['view'] is not None else None
+        epoch = state['navigation_epoch']
+        if (self.closed or view is None or epoch is None
+                or self.navigation_epochs.get(view) is not epoch or epoch['overflow']
+                or epoch['arrivals'].get(state['uri']) != 1):
+            return
+        key = (state['uri'], status)
+        epoch['responses'].setdefault(key, []).append((state['method'], headers))
+
+    def take_response_metadata(self, view, uri, status):
+        """Return one verified main-response record; never guess a QL method.
+
+        WebKit's URIResponse hides HTTP headers and URIRequest hides the method
+        for custom schemes. URISchemeRequest exposes the real method, so capture
+        it with the verified response before finishing that native request.
+        """
+        epoch = self.navigation_epochs.get(view)
+        if (self.closed or epoch is None or epoch['overflow']
+                or epoch['arrivals'].get(uri) != 1):
+            raise ValueError('QL navigation response metadata is missing or ambiguous. Reload the page.')
+        candidates = epoch['responses'].pop((uri, status), ())
+        if len(candidates) != 1:
+            raise ValueError('QL navigation response metadata is missing or ambiguous. Reload the page.')
+        return candidates[0]
 
     def _error(self, request, message):
         error = self.GLib.Error.new_literal(self.Gio.io_error_quark(),
@@ -155,16 +218,21 @@ class QLSchemeHandler:
         deadline = time.monotonic() + 30.0
         try:
             uri = request.get_uri()
-            method = request.get_http_method() or 'GET'
+            method = request.get_http_method()
+            if not isinstance(method, str) or not method:
+                raise ValueError('The native QL request method is unavailable; nothing was submitted.')
             headers = []
             native_headers = request.get_http_headers()
             if native_headers is not None:
                 native_headers.foreach(lambda name, value, *_: headers.append((name, value)), None)
             check_request_origin(uri, headers)
             stream = request.get_http_body()
+            view = request.get_web_view()
+            epoch = self._capture_navigation(view, uri)
             state = dict(request=request, uri=uri, method=method, headers=tuple(headers),
                          stream=stream, body=bytearray(), cancellable=self.Gio.Cancellable(),
-                         limit=MAX_BODY_BYTES, future=None, timer=0, deadline=deadline)
+                         limit=MAX_BODY_BYTES, future=None, timer=0, deadline=deadline,
+                         view=ref(view) if view is not None else None, navigation_epoch=epoch)
             # A timed-out request can be freed while its transport future still
             # runs. Object ids can then be reused, but these callback tokens
             # cannot route a stale response to a later document.
@@ -269,6 +337,7 @@ class QLSchemeHandler:
             for name, value in headers:
                 fields.append(name, value)
             native.set_http_headers(fields)
+            self._record_response_metadata(state, response.status, headers)
             request.finish_with_response(native)
         except Exception as exc:
             self._error(request, exc)
@@ -277,6 +346,7 @@ class QLSchemeHandler:
         if self.closed:
             return
         self.closed = True
+        self.navigation_epochs.clear()
         for key in tuple(self.pending):
             state = self.pending[key]
             if state['future'] is not None:

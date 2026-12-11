@@ -139,6 +139,11 @@ class QLBrowserSmoke(unittest.TestCase):
             '<form id="submit" action="/cgi/echo.cgi" method="post">'
             '<input name="message" value="Feather &amp; Quantum">'
             '<button type="submit">Send</button></form>\n', encoding='utf-8')
+        (site/'redirect-form.html').write_text(
+            '<!doctype html><meta charset="utf-8"><title>QL redirect form</title>'
+            '<form id="submit" action="/cgi/redirect.cgi" method="post">'
+            '<input name="message" value="Submit once">'
+            '<button type="submit">Send</button></form>\n', encoding='utf-8')
         (site/'cgi').mkdir()
         self.post_log = self.root/'received-posts.jsonl'
         cgi = site/'cgi/echo.cgi'
@@ -152,6 +157,17 @@ class QLBrowserSmoke(unittest.TestCase):
             'print("<!doctype html><title>QL POST received</title><pre id=received>" + html.escape(body) + "</pre>")\n',
             encoding='utf-8')
         cgi.chmod(0o700)
+        self.redirect_log = self.root/'received-redirect-posts.jsonl'
+        redirect = site/'cgi/redirect.cgi'
+        redirect.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, os, sys\n'
+            'body = sys.stdin.buffer.read(int(os.environ["CONTENT_LENGTH"])).decode("ascii")\n'
+            f'with open({str(self.redirect_log)!r}, "a", encoding="utf-8") as log:\n'
+            '    log.write(json.dumps({"method": os.environ["REQUEST_METHOD"], "body": body}) + "\\n")\n'
+            'print("Status: 307 Temporary Redirect\\r\\nLocation: /cgi/echo.cgi\\r\\n'
+            'Content-Type: text/plain\\r\\n\\r\\nSubmit once", end="")\n', encoding='utf-8')
+        redirect.chmod(0o700)
         server_config = self.site_root/'server.toml'
         existing = server_config.read_text(encoding='utf-8')
         with server_config.open('a', encoding='utf-8') as configuration:
@@ -270,6 +286,22 @@ class QLBrowserSmoke(unittest.TestCase):
         self.assertEqual(parse_qs(delivered), {'message': ['Feather & Quantum']})
         posts = [json.loads(line) for line in self.post_log.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(posts, [{'method': 'POST', 'body': delivered}])
+        self.assertTrue(tab.dirty, 'A submitted QL form must retain the edited-tab protection.')
+
+        # URIRequest.get_http_method() is None for custom schemes. A real POST
+        # followed by 307 must use the scheme callback's method and stop before
+        # any second action, rather than accidentally becoming a fresh GET.
+        tab.navigate('ql://demo.ql/redirect-form.html')
+        self.loaded(tab, 'QL redirect form')
+        self.js(tab, "setTimeout(() => document.querySelector('#submit').requestSubmit(), 0); 'queued'")
+        self.spin_until(lambda: tab.failed)
+        status = tab.container.get_first_child()
+        self.assertIn('resubmitting a request body', status.get_description())
+        redirect_posts = [json.loads(line) for line in
+                          self.redirect_log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(redirect_posts, [{'method': 'POST', 'body': 'message=Submit+once'}])
+        self.assertEqual(self.post_log.read_text(encoding='utf-8').splitlines(),
+                         [json.dumps(posts[0])], 'The redirect destination received another request.')
         self.assertFalse((self.root/'profile/browser.sqlite3').exists())
 
 

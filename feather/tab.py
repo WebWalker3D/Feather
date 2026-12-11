@@ -23,6 +23,7 @@ class BrowserTab:
         self.tls_verified = False
         self.ql_verified = False
         self.ql_redirect_count = 0
+        self.navigation_generation = 0
         self.mixed_content = False
         self.last_used = time.monotonic()
         self.view = None
@@ -108,6 +109,7 @@ class BrowserTab:
         self.ql_redirect_count = 0
         if self.window.closing:
             return
+        self.navigation_generation += 1
         self.uri = uri
         self.navigation.authorize_native(uri)
         self.session_state = None
@@ -165,6 +167,8 @@ class BrowserTab:
         self.ql_verified = False
         if view is None:
             return
+        self.navigation_generation += 1
+        self.window.engine.ql_handler.forget_view(view)
         self.view = None  # Late callbacks may not act on the detached view.
         if self.inspector:
             if self.inspector_signal:
@@ -221,6 +225,8 @@ class BrowserTab:
         if view is not self.view:
             return
         if event == WebKit.LoadEvent.STARTED:
+            self.navigation_generation += 1
+            self.window.engine.ql_handler.begin_navigation(view)
             self.tls_verified = False
             self.ql_verified = False
             self.mixed_content = False
@@ -301,22 +307,35 @@ class BrowserTab:
                     and urlsplit(response.get_uri() or '').scheme.lower() == 'ql'):
                 from .ql_scheme import REDIRECT_STATUSES, ql_redirect_target
                 status = response.get_status_code()
+                try:
+                    method, headers = self.window.engine.ql_handler.take_response_metadata(
+                        view, response.get_uri(), status)
+                except ValueError as exc:
+                    decision.ignore()
+                    self.show_error('QL navigation could not be verified', str(exc), response.get_uri())
+                    return True
+                # URIRequest.get_http_method() returns None for ql. Use the
+                # actual URISchemeRequest method even for nonredirect responses.
+                self.post_guard = method.upper() not in ('GET', 'HEAD')
+                if self.post_guard:
+                    self.dirty = True
                 if status in REDIRECT_STATUSES:
                     decision.ignore()
                     try:
                         if self.ql_redirect_count >= 10:
                             raise ValueError('The QL site redirected too many times.')
-                        headers = response.get_http_headers()
-                        location = headers.get_one('location') if headers else None
-                        method = decision.get_request().get_http_method() or 'GET'
+                        locations = [value for name, value in headers if name == 'location']
+                        location = locations[0] if len(locations) == 1 else None
                         target = ql_redirect_target(response.get_uri(), location, status, method)
                     except ValueError as exc:
                         self.show_error('QL redirect could not be followed', str(exc), response.get_uri())
                         return True
                     self.ql_redirect_count += 1
                     original = self.uri
+                    generation = self.navigation_generation
                     def follow():
-                        if self.view is view and self.uri == original and not self.failed:
+                        if (self.view is view and self.uri == original and not self.failed
+                                and self.navigation_generation == generation):
                             self.uri = target
                             self.navigation.authorize_native(target)
                             view.load_uri(target)
@@ -350,13 +369,21 @@ class BrowserTab:
                 self.window.notify_user('Automatic pop-up blocked.')
                 return True
             return False
-        method = request.get_http_method() or 'GET'
-        if method.upper() not in ('GET', 'HEAD'):
+        method = request.get_http_method()
+        ql = urlsplit(uri).scheme.lower() == 'ql'
+        navigation_type = action.get_navigation_type() if ql and method is None else None
+        if method is None and not ql:
+            method = 'GET'
+        maybe_form = navigation_type in (WebKit.NavigationType.FORM_SUBMITTED,
+                                          WebKit.NavigationType.FORM_RESUBMITTED)
+        if (method is not None and method.upper() not in ('GET', 'HEAD')) or maybe_form:
             self.post_guard = True
             self.dirty = True
         modifiers = action.get_modifiers()
         new_tab = action.get_mouse_button() == 2 or bool(modifiers & Gdk.ModifierType.CONTROL_MASK)
-        if action.is_user_gesture() and new_tab and method.upper() == 'GET':
+        get_navigation = ((method is not None and method.upper() == 'GET')
+                          or navigation_type == WebKit.NavigationType.LINK_CLICKED)
+        if action.is_user_gesture() and new_tab and get_navigation:
             decision.ignore()
             self.window.new_tab(uri, select=bool(modifiers & Gdk.ModifierType.SHIFT_MASK))
             return True
