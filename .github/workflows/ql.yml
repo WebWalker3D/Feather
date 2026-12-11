@@ -56,7 +56,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/qldns-target
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -76,6 +75,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build pinned native QLdns applications
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/qldns-target
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           cargo +1.100.1 build --locked --manifest-path .ci/qldns-server/Cargo.toml
