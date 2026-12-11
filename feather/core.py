@@ -25,6 +25,20 @@ def _validate_url(uri: str) -> str:
             if parts.username is not None or parts.password is not None:
                 raise ValueError('Do not put a username or password in the address. Use the site login.')
             _ = parts.port  # Validate port range and syntax.
+        elif parts.scheme == 'ql':
+            # Reuse the transport's authority and target grammar without loading
+            # QCS or its cryptographic dependencies into the browser process.
+            from .ql_transport import parse_ql_uri
+            authority, _target = parse_ql_uri(uri)
+            if not parts.netloc.isascii():
+                # WebKit percent-escapes a custom-scheme Unicode host instead of
+                # applying IDNA. Normalize typed names before handing it a URI,
+                # preserving whether the browser origin has an explicit port.
+                host = authority.rsplit(':', 1)[0]
+                netloc = host + (f':{parts.port}' if parts.port is not None else '')
+                start = uri.index('://') + 3
+                # Replacing only the authority also retains explicit empty ?/#.
+                return uri[:start] + netloc + uri[start + len(parts.netloc):]
         elif parts.scheme == 'file':
             if parts.netloc not in ('', 'localhost') or not parts.path.startswith('/'):
                 raise ValueError('Only local file addresses are supported.')
@@ -77,11 +91,11 @@ def normalize_input(text: str) -> str:
 
 def navigation_kind(uri: str, from_web: bool = False) -> str:
     """Classify navigation, not subresources. External launches still need consent."""
-    if not isinstance(uri, str) or len(uri) > 65536 or any(ord(c) < 32 for c in uri):
+    if not isinstance(uri, str) or len(uri) > 65536 or any(ord(c) < 32 or ord(c) == 127 for c in uri):
         return 'deny'
     try:
         scheme = urlsplit(uri).scheme.lower()
-        if scheme in ('http', 'https'):
+        if scheme in ('http', 'https', 'ql'):
             _validate_url(uri)
             return 'web'
         if uri == 'about:blank' or (scheme == 'blob' and from_web):

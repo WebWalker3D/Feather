@@ -1,0 +1,43 @@
+name: Quantum Leap browsing
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install optional QL runtime
+        run: |
+          python -m venv "$RUNNER_TEMP/feather-ql"
+          "$RUNNER_TEMP/feather-ql/bin/python" -m pip install -r requirements-ql.txt
+      - name: Unit and encrypted loopback tests
+        run: |
+          python -m unittest discover -s tests -v
+          "$RUNNER_TEMP/feather-ql/bin/python" tests/ql_loopback.py -v
+      - name: Install desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-webkit-6.0 xvfb xauth dbus-x11
+      - name: Native API and adapter checks
+        run: |
+          /usr/bin/python3 -I launcher.py --check
+          /usr/bin/python3 -m unittest discover -s tests -p ql_native.py -v
+      - name: Render QL pages with the WebKit sandbox enabled
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          export FEATHER_QL_PYTHON="$RUNNER_TEMP/feather-ql/bin/python"
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -p ql_browser_smoke.py -v

@@ -24,6 +24,18 @@ class StoreTests(unittest.TestCase):
         self.store.save_session(tabs, 1)
         self.assertEqual(self.store.load_session(), (tabs, 1))
 
+    def test_ql_session_history_and_bookmark_survive_reopen(self):
+        uri = 'ql://demo.ql:443/docs?q=one#section'
+        tabs = [{'uri': uri, 'title': 'Quantum page', 'keep_awake': False}]
+        self.store.save_session(tabs, 0)
+        self.store.visit(uri, 'Quantum page')
+        self.assertTrue(self.store.toggle_bookmark(uri, 'Quantum page'))
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.load_session(), (tabs, 0))
+        self.assertEqual(self.store.history('Quantum'), [{'uri': uri, 'title': 'Quantum page'}])
+        self.assertEqual(self.store.bookmarks(), [{'uri': uri, 'title': 'Quantum page'}])
+
     def test_unsafe_session_filtered(self):
         self.store.save_session([{'uri':'javascript:alert(1)', 'title':'Bad'},
                                  {'uri':'https://example.com', 'title':'Good'}], 1)

@@ -284,9 +284,11 @@ class BrowserWindow(Adw.ApplicationWindow):
                 if not self.address_focus.contains_focus():
                     self.address.set_text('' if tab.uri == 'about:blank' else tab.uri)
                 self.state_status.set_text(tab.state_label())
-                secure = tab.tls_verified and not tab.mixed_content and not tab.failed
+                secure = (tab.tls_verified or tab.ql_verified) and not tab.mixed_content and not tab.failed
                 self.security.set_from_icon_name('channel-secure-symbolic' if secure else 'dialog-information-symbolic')
-                self.security.set_tooltip_text('TLS certificate verified' if secure else 'Not a verified secure connection')
+                self.security.set_tooltip_text(('Quantum Leap peer and response verified' if tab.ql_verified
+                                               else 'TLS certificate verified') if secure
+                                              else 'Not a verified secure connection')
                 self.set_title(tab.title[:100] + (' — Feather (Private)' if self.private else ' — Feather'))
             self.count_status.set_label(f'{self.live_count()} live / {len(self.tabs)} tabs')
         finally:

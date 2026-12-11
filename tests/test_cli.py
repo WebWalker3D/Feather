@@ -15,6 +15,12 @@ class CLITests(unittest.TestCase):
         self.assertFalse(options.private)
         self.assertFalse(options.minimal)
         self.assertEqual(options.urls, [])
+        self.assertIsNone(options.ql_config)
+
+    def test_ql_configuration_and_uri_are_separate_arguments(self):
+        options = self.api().parse_args(['--ql-config', '/tmp/ql sites.json', 'ql://demo.ql/'])
+        self.assertEqual(options.ql_config, '/tmp/ql sites.json')
+        self.assertEqual(options.urls, ['ql://demo.ql/'])
 
     def test_modes(self):
         options = self.api().parse_args(['--private', '--minimal', '--software-rendering', '--fresh', 'example.com'])

@@ -25,6 +25,7 @@ class InstallerTests(unittest.TestCase):
             desktop = paths.desktop.read_text()
             self.assertIn('Type=Application', desktop)
             self.assertIn('x-scheme-handler/https;', desktop)
+            self.assertIn('x-scheme-handler/ql;', desktop)
             self.assertIn(' %U', desktop)
             self.assertNotIn('xdg-settings', desktop)
 

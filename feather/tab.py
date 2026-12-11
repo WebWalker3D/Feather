@@ -21,6 +21,8 @@ class BrowserTab:
         self.post_guard = False
         self.failed = False
         self.tls_verified = False
+        self.ql_verified = False
+        self.ql_redirect_count = 0
         self.mixed_content = False
         self.last_used = time.monotonic()
         self.view = None
@@ -103,6 +105,7 @@ class BrowserTab:
         self.view.load_uri(self.uri)
 
     def navigate(self, uri):
+        self.ql_redirect_count = 0
         if self.window.closing:
             return
         self.uri = uri
@@ -110,6 +113,7 @@ class BrowserTab:
         self.session_state = None
         self.failed = False
         self.tls_verified = False
+        self.ql_verified = False
         if uri == 'about:blank':
             self.dispose_view()
             self.title = 'New tab'
@@ -157,6 +161,8 @@ class BrowserTab:
 
     def dispose_view(self):
         view = self.view
+        self.tls_verified = False
+        self.ql_verified = False
         if view is None:
             return
         self.view = None  # Late callbacks may not act on the detached view.
@@ -216,6 +222,7 @@ class BrowserTab:
             return
         if event == WebKit.LoadEvent.STARTED:
             self.tls_verified = False
+            self.ql_verified = False
             self.mixed_content = False
         elif event == WebKit.LoadEvent.COMMITTED:
             self.uri = view.get_uri() or self.uri
@@ -224,6 +231,10 @@ class BrowserTab:
             self.post_guard = False
             self.failed = False
             self.permission_notified.clear()
+            self.ql_redirect_count = 0
+            # A ql document can commit only after QLSchemeHandler receives a
+            # fully verified response from the pinned QCS client.
+            self.ql_verified = urlsplit(self.uri).scheme.lower() == 'ql'
             if self.uri.startswith('https:'):
                 valid, _certificate, errors = view.get_tls_info()
                 self.tls_verified = bool(valid and int(errors) == 0)
@@ -239,6 +250,7 @@ class BrowserTab:
             self.uri = uri
         self.failed = True
         self.tls_verified = False
+        self.ql_verified = False
         view = self.view
         self.placeholder(title, description, 'dialog-warning-symbolic', retry=True)
         self.update()
@@ -284,6 +296,34 @@ class BrowserTab:
 
     def _policy(self, view, decision, decision_type):
         if decision_type == WebKit.PolicyDecisionType.RESPONSE:
+            response = decision.get_response()
+            if (decision.is_main_frame_main_resource()
+                    and urlsplit(response.get_uri() or '').scheme.lower() == 'ql'):
+                from .ql_scheme import REDIRECT_STATUSES, ql_redirect_target
+                status = response.get_status_code()
+                if status in REDIRECT_STATUSES:
+                    decision.ignore()
+                    try:
+                        if self.ql_redirect_count >= 10:
+                            raise ValueError('The QL site redirected too many times.')
+                        headers = response.get_http_headers()
+                        location = headers.get_one('location') if headers else None
+                        method = decision.get_request().get_http_method() or 'GET'
+                        target = ql_redirect_target(response.get_uri(), location, status, method)
+                    except ValueError as exc:
+                        self.show_error('QL redirect could not be followed', str(exc), response.get_uri())
+                        return True
+                    self.ql_redirect_count += 1
+                    original = self.uri
+                    def follow():
+                        if self.view is view and self.uri == original and not self.failed:
+                            self.uri = target
+                            self.navigation.authorize_native(target)
+                            view.load_uri(target)
+                            self.update()
+                        return False
+                    GLib.idle_add(follow)
+                    return True
             if decision.is_main_frame_main_resource() and not decision.is_mime_type_supported():
                 decision.download()
                 return True
