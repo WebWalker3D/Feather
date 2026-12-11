@@ -233,9 +233,40 @@ class QLBrowserSmoke(unittest.TestCase):
         return results[0]
 
     def loaded(self, tab, title, uri=None):
-        self.spin_until(lambda: tab.failed or (tab.view is not None
-                         and not tab.view.is_loading() and tab.view.get_title() in
-                         (title, 'QL assets failed') and (uri is None or tab.view.get_uri() == uri)))
+        def snapshot():
+            view = tab.view
+            return {
+                'tab_uri': tab.uri, 'failed': tab.failed,
+                'view_uri': view.get_uri() if view else None,
+                'view_title': view.get_title() if view else None,
+                'view_loading': view.is_loading() if view else None,
+                'generation': tab.navigation_generation,
+                'redirect_count': tab.ql_redirect_count,
+                'pending_redirect': tab.ql_pending_redirect,
+                'ql_verified': tab.ql_verified,
+            }
+        events = []
+        def record(name):
+            def observed(_view, *args):
+                events.append({'event': name, **snapshot()})
+                del events[:-24]
+            return observed
+        view = tab.view
+        signals = ([view.connect(name, record(name)) for name in
+                    ('load-changed', 'notify::uri', 'notify::title', 'notify::is-loading')]
+                   if view else [])
+        try:
+            self.spin_until(lambda: tab.failed or (tab.view is not None
+                             and not tab.view.is_loading() and tab.view.get_title() in
+                             (title, 'QL assets failed') and (uri is None or tab.view.get_uri() == uri)))
+        except self.failureException as exc:
+            self.fail(f'{exc}\nQL navigation diagnostics: ' + json.dumps({
+                'expected_uri': uri, 'expected_title': title,
+                'actual': snapshot(), 'recent_events': events,
+            }, sort_keys=True))
+        finally:
+            for signal in signals:
+                view.disconnect(signal)
         status = tab.container.get_first_child()
         detail = status.get_description() if hasattr(status, 'get_description') else ''
         self.assertFalse(tab.failed,

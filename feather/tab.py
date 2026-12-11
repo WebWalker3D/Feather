@@ -23,6 +23,7 @@ class BrowserTab:
         self.tls_verified = False
         self.ql_verified = False
         self.ql_redirect_count = 0
+        self.ql_pending_redirect = None
         self.navigation_generation = 0
         self.mixed_content = False
         self.last_used = time.monotonic()
@@ -109,6 +110,7 @@ class BrowserTab:
         self.ql_redirect_count = 0
         if self.window.closing:
             return
+        self.ql_pending_redirect = None
         self.navigation_generation += 1
         self.uri = uri
         self.navigation.authorize_native(uri)
@@ -163,6 +165,7 @@ class BrowserTab:
 
     def dispose_view(self):
         view = self.view
+        self.ql_pending_redirect = None
         self.tls_verified = False
         self.ql_verified = False
         if view is None:
@@ -217,6 +220,12 @@ class BrowserTab:
 
     def _uri_changed(self, view, _param):
         if view is self.view and not self.failed:
+            pending = self.ql_pending_redirect
+            if pending is not None and pending[0] == self.navigation_generation:
+                # Ignoring a QL redirect response can restore the previously
+                # committed URI before our idle callback runs. That rollback
+                # must not replace the navigation we are about to continue.
+                return
             self.uri = observed_uri(self.uri, view.get_uri(), view.is_loading())
             self.update()
             self.window.schedule_save()
@@ -225,6 +234,7 @@ class BrowserTab:
         if view is not self.view:
             return
         if event == WebKit.LoadEvent.STARTED:
+            self.ql_pending_redirect = None
             self.navigation_generation += 1
             self.window.engine.ql_handler.begin_navigation(view)
             self.tls_verified = False
@@ -252,6 +262,7 @@ class BrowserTab:
         self.update()
 
     def show_error(self, title, description, uri=None):
+        self.ql_pending_redirect = None
         if uri and (uri == self.uri or navigation_kind(uri, from_web=True) == 'web'):
             self.uri = uri
         self.failed = True
@@ -320,7 +331,6 @@ class BrowserTab:
                 if self.post_guard:
                     self.dirty = True
                 if status in REDIRECT_STATUSES:
-                    decision.ignore()
                     try:
                         if self.ql_redirect_count >= 10:
                             raise ValueError('The QL site redirected too many times.')
@@ -328,12 +338,21 @@ class BrowserTab:
                         location = locations[0] if len(locations) == 1 else None
                         target = ql_redirect_target(response.get_uri(), location, status, method)
                     except ValueError as exc:
+                        decision.ignore()
                         self.show_error('QL redirect could not be followed', str(exc), response.get_uri())
                         return True
                     self.ql_redirect_count += 1
                     original = self.uri
                     generation = self.navigation_generation
+                    pending = (generation, target)
+                    self.ql_pending_redirect = pending
+                    # Set the pending state before cancellation, which may
+                    # synchronously notify a rollback to the committed URI.
+                    decision.ignore()
                     def follow():
+                        if self.ql_pending_redirect is not pending:
+                            return False
+                        self.ql_pending_redirect = None
                         if (self.view is view and self.uri == original and not self.failed
                                 and self.navigation_generation == generation):
                             self.uri = target

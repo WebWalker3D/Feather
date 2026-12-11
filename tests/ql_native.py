@@ -512,17 +512,19 @@ class QLNativeTabPolicyTests(unittest.TestCase):
         self.handler.begin_navigation(self.view)
         self.tab = SimpleNamespace(
             view=self.view, uri='ql://site.test/docs', failed=False,
-            window=SimpleNamespace(engine=SimpleNamespace(ql_handler=self.handler)),
+            window=SimpleNamespace(engine=SimpleNamespace(ql_handler=self.handler),
+                                   schedule_save=lambda: None),
             dirty=False, post_guard=False,
             navigation_generation=0,
-            ql_redirect_count=0, navigation=NavigationGuard(), update=lambda: None,
+            ql_redirect_count=0, ql_pending_redirect=None,
+            navigation=NavigationGuard(), update=lambda: None,
             show_error=lambda *args: self.errors.append(args))
 
     def tearDown(self):
         self.handler.close()
         drain_callbacks()
 
-    def redirect(self, status=308, location='/docs/', method='GET', capture=True):
+    def redirect(self, status=308, location='/docs/', method='GET', capture=True, ignore=None):
         if capture:
             headers = () if location is None else (('location', location),)
             self.transport.response = QLResponse(status, headers, b'')
@@ -539,7 +541,7 @@ class QLNativeTabPolicyTests(unittest.TestCase):
             is_main_frame_main_resource=lambda: True,
             is_mime_type_supported=lambda: True,
             get_request=lambda: SimpleNamespace(get_http_method=lambda: None),
-            ignore=lambda: None)
+            ignore=(lambda: None) if ignore is None else ignore)
         return BrowserTab._policy(self.tab, self.view, decision, WebKit.PolicyDecisionType.RESPONSE)
 
     def test_directory_redirect_navigates_with_the_final_ql_address(self):
@@ -547,6 +549,31 @@ class QLNativeTabPolicyTests(unittest.TestCase):
         self.assertTrue(spin_until(lambda: self.navigations))
         self.assertEqual(self.navigations, ['ql://site.test/docs/'])
         self.assertEqual(self.tab.uri, 'ql://site.test/docs/')
+        self.assertEqual(self.errors, [])
+
+    def test_directory_redirect_survives_cancelled_uri_rollback(self):
+        self.assertTrue(self.redirect())
+        # Ignoring a provisional response can restore the previous committed
+        # page's URI before GLib dispatches our deferred redirect. This is a
+        # notification about cancellation, not a new navigation generation.
+        self.view.get_uri = lambda: 'ql://site.test/'
+        self.view.is_loading = lambda: False
+        BrowserTab._uri_changed(self.tab, self.view, None)
+        self.assertTrue(spin_until(lambda: self.navigations))
+        self.assertEqual(self.navigations, ['ql://site.test/docs/'])
+        self.assertEqual(self.tab.uri, 'ql://site.test/docs/')
+        self.assertIsNone(self.tab.ql_pending_redirect)
+        self.assertEqual(self.errors, [])
+
+    def test_directory_redirect_survives_synchronous_cancelled_uri_rollback(self):
+        self.view.get_uri = lambda: 'ql://site.test/'
+        self.view.is_loading = lambda: False
+        self.assertTrue(self.redirect(
+            ignore=lambda: BrowserTab._uri_changed(self.tab, self.view, None)))
+        self.assertTrue(spin_until(lambda: self.navigations))
+        self.assertEqual(self.navigations, ['ql://site.test/docs/'])
+        self.assertEqual(self.tab.uri, 'ql://site.test/docs/')
+        self.assertIsNone(self.tab.ql_pending_redirect)
         self.assertEqual(self.errors, [])
 
     def test_cross_origin_redirect_never_navigates(self):
@@ -574,12 +601,27 @@ class QLNativeTabPolicyTests(unittest.TestCase):
         drain_callbacks()
         self.assertEqual(self.navigations, [])
         self.assertEqual(self.tab.uri, 'https://example.com/')
+        self.assertIsNone(self.tab.ql_pending_redirect)
+
+    def test_deferred_redirect_does_not_replace_explicit_navigation(self):
+        self.tab.window.closing = False
+        self.tab.ensure_view = lambda: None
+        self.tab.container = object()
+        self.view.set_visible = lambda visible: None
+        self.view.get_parent = lambda: self.tab.container
+        self.assertTrue(self.redirect())
+        BrowserTab.navigate(self.tab, 'https://example.com/')
+        drain_callbacks()
+        self.assertEqual(self.navigations, ['https://example.com/'])
+        self.assertEqual(self.tab.uri, 'https://example.com/')
+        self.assertIsNone(self.tab.ql_pending_redirect)
 
     def test_deferred_redirect_does_not_replace_new_provisional_navigation(self):
         self.assertTrue(self.redirect())
         BrowserTab._load_changed(self.tab, self.view, WebKit.LoadEvent.STARTED)
         drain_callbacks()
         self.assertEqual(self.navigations, [])
+        self.assertIsNone(self.tab.ql_pending_redirect)
 
     def test_missing_verified_metadata_cannot_follow_redirect(self):
         self.assertTrue(self.redirect(capture=False))
