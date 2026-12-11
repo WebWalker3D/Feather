@@ -26,6 +26,8 @@ def parse_args(argv=None):
     parser.add_argument('--software-rendering', action='store_true', help='Disable WebKit hardware compositing (may increase CPU use)')
     parser.add_argument('--fresh', action='store_true', help='Skip saved tab restoration; does not delete cookies or bookmarks')
     parser.add_argument('--profile', metavar='DIRECTORY', help='Use a separate profile directory')
+    parser.add_argument('--ql-config', metavar='FILE',
+                        help='QL site registry; defaults to ql.json beside this profile\'s settings')
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument('--check', action='store_true', help='Check native runtime dependencies without opening a window')
     checks.add_argument('--self-test', action='store_true', help='Run toolkit-independent unit and installer tests')
@@ -89,7 +91,8 @@ def check_runtime() -> int:
         gi.require_version('Gtk', '4.0')
         gi.require_version('Adw', '1')
         gi.require_version('WebKit', '6.0')
-        from gi.repository import Gtk, Adw, WebKit
+        gi.require_version('Soup', '3.0')
+        from gi.repository import Gtk, Adw, WebKit, Soup
         print(f'GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}')
         print(f'libadwaita {Adw.get_major_version()}.{Adw.get_minor_version()}.{Adw.get_micro_version()}')
         print(f'WebKitGTK {WebKit.get_major_version()}.{WebKit.get_minor_version()}.{WebKit.get_micro_version()} (API 6.0)')
@@ -98,6 +101,14 @@ def check_runtime() -> int:
         for cls, methods in ((WebKit.NetworkSession, ('new', 'new_ephemeral', 'set_tls_errors_policy')),
                              (WebKit.WebView, ('get_network_session', 'get_session_state', 'get_display_capture_state')),
                              (WebKit.UserScript, ('new_for_world',)),
+                             (WebKit.WebContext, ('register_uri_scheme', 'get_security_manager')),
+                             (WebKit.URISchemeRequest, ('get_http_method', 'get_http_headers',
+                                                       'get_http_body', 'finish_with_response', 'finish_error')),
+                             (WebKit.URISchemeResponse, ('new', 'set_content_type', 'set_status', 'set_http_headers')),
+                             (WebKit.SecurityManager, ('register_uri_scheme_as_secure',
+                                                      'register_uri_scheme_as_cors_enabled',
+                                                      'register_uri_scheme_as_display_isolated')),
+                             (Soup.MessageHeaders, ('new', 'append')),
                              (Adw.TabView, ('close_page_finish',))):
             for method in methods:
                 if not hasattr(cls, method):

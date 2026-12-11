@@ -108,7 +108,7 @@ Icon=web-browser-symbolic
 Terminal=false
 StartupNotify=true
 Categories=Network;WebBrowser;
-MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/ql;
 Actions=Private;Minimal;
 
 [Desktop Action Private]

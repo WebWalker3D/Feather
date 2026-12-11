@@ -21,6 +21,10 @@ class BrowserTab:
         self.post_guard = False
         self.failed = False
         self.tls_verified = False
+        self.ql_verified = False
+        self.ql_redirect_count = 0
+        self.ql_pending_redirect = None
+        self.navigation_generation = 0
         self.mixed_content = False
         self.last_used = time.monotonic()
         self.view = None
@@ -103,13 +107,17 @@ class BrowserTab:
         self.view.load_uri(self.uri)
 
     def navigate(self, uri):
+        self.ql_redirect_count = 0
         if self.window.closing:
             return
+        self.ql_pending_redirect = None
+        self.navigation_generation += 1
         self.uri = uri
         self.navigation.authorize_native(uri)
         self.session_state = None
         self.failed = False
         self.tls_verified = False
+        self.ql_verified = False
         if uri == 'about:blank':
             self.dispose_view()
             self.title = 'New tab'
@@ -157,8 +165,13 @@ class BrowserTab:
 
     def dispose_view(self):
         view = self.view
+        self.ql_pending_redirect = None
+        self.tls_verified = False
+        self.ql_verified = False
         if view is None:
             return
+        self.navigation_generation += 1
+        self.window.engine.ql_handler.forget_view(view)
         self.view = None  # Late callbacks may not act on the detached view.
         if self.inspector:
             if self.inspector_signal:
@@ -207,6 +220,12 @@ class BrowserTab:
 
     def _uri_changed(self, view, _param):
         if view is self.view and not self.failed:
+            pending = self.ql_pending_redirect
+            if pending is not None and pending[0] == self.navigation_generation:
+                # Ignoring a QL redirect response can restore the previously
+                # committed URI before our idle callback runs. That rollback
+                # must not replace the navigation we are about to continue.
+                return
             self.uri = observed_uri(self.uri, view.get_uri(), view.is_loading())
             self.update()
             self.window.schedule_save()
@@ -215,7 +234,11 @@ class BrowserTab:
         if view is not self.view:
             return
         if event == WebKit.LoadEvent.STARTED:
+            self.ql_pending_redirect = None
+            self.navigation_generation += 1
+            self.window.engine.ql_handler.begin_navigation(view)
             self.tls_verified = False
+            self.ql_verified = False
             self.mixed_content = False
         elif event == WebKit.LoadEvent.COMMITTED:
             self.uri = view.get_uri() or self.uri
@@ -224,6 +247,10 @@ class BrowserTab:
             self.post_guard = False
             self.failed = False
             self.permission_notified.clear()
+            self.ql_redirect_count = 0
+            # A ql document can commit only after QLSchemeHandler receives a
+            # fully verified response from the pinned QCS client.
+            self.ql_verified = urlsplit(self.uri).scheme.lower() == 'ql'
             if self.uri.startswith('https:'):
                 valid, _certificate, errors = view.get_tls_info()
                 self.tls_verified = bool(valid and int(errors) == 0)
@@ -235,10 +262,12 @@ class BrowserTab:
         self.update()
 
     def show_error(self, title, description, uri=None):
+        self.ql_pending_redirect = None
         if uri and (uri == self.uri or navigation_kind(uri, from_web=True) == 'web'):
             self.uri = uri
         self.failed = True
         self.tls_verified = False
+        self.ql_verified = False
         view = self.view
         self.placeholder(title, description, 'dialog-warning-symbolic', retry=True)
         self.update()
@@ -284,6 +313,55 @@ class BrowserTab:
 
     def _policy(self, view, decision, decision_type):
         if decision_type == WebKit.PolicyDecisionType.RESPONSE:
+            response = decision.get_response()
+            if (decision.is_main_frame_main_resource()
+                    and urlsplit(response.get_uri() or '').scheme.lower() == 'ql'):
+                from .ql_scheme import REDIRECT_STATUSES, ql_redirect_target
+                status = response.get_status_code()
+                try:
+                    method, headers = self.window.engine.ql_handler.take_response_metadata(
+                        view, response.get_uri(), status)
+                except ValueError as exc:
+                    decision.ignore()
+                    self.show_error('QL navigation could not be verified', str(exc), response.get_uri())
+                    return True
+                # URIRequest.get_http_method() returns None for ql. Use the
+                # actual URISchemeRequest method even for nonredirect responses.
+                self.post_guard = method.upper() not in ('GET', 'HEAD')
+                if self.post_guard:
+                    self.dirty = True
+                if status in REDIRECT_STATUSES:
+                    try:
+                        if self.ql_redirect_count >= 10:
+                            raise ValueError('The QL site redirected too many times.')
+                        locations = [value for name, value in headers if name == 'location']
+                        location = locations[0] if len(locations) == 1 else None
+                        target = ql_redirect_target(response.get_uri(), location, status, method)
+                    except ValueError as exc:
+                        decision.ignore()
+                        self.show_error('QL redirect could not be followed', str(exc), response.get_uri())
+                        return True
+                    self.ql_redirect_count += 1
+                    original = self.uri
+                    generation = self.navigation_generation
+                    pending = (generation, target)
+                    self.ql_pending_redirect = pending
+                    # Set the pending state before cancellation, which may
+                    # synchronously notify a rollback to the committed URI.
+                    decision.ignore()
+                    def follow():
+                        if self.ql_pending_redirect is not pending:
+                            return False
+                        self.ql_pending_redirect = None
+                        if (self.view is view and self.uri == original and not self.failed
+                                and self.navigation_generation == generation):
+                            self.uri = target
+                            self.navigation.authorize_native(target)
+                            view.load_uri(target)
+                            self.update()
+                        return False
+                    GLib.idle_add(follow)
+                    return True
             if decision.is_main_frame_main_resource() and not decision.is_mime_type_supported():
                 decision.download()
                 return True
@@ -310,13 +388,21 @@ class BrowserTab:
                 self.window.notify_user('Automatic pop-up blocked.')
                 return True
             return False
-        method = request.get_http_method() or 'GET'
-        if method.upper() not in ('GET', 'HEAD'):
+        method = request.get_http_method()
+        ql = urlsplit(uri).scheme.lower() == 'ql'
+        navigation_type = action.get_navigation_type() if ql and method is None else None
+        if method is None and not ql:
+            method = 'GET'
+        maybe_form = navigation_type in (WebKit.NavigationType.FORM_SUBMITTED,
+                                          WebKit.NavigationType.FORM_RESUBMITTED)
+        if (method is not None and method.upper() not in ('GET', 'HEAD')) or maybe_form:
             self.post_guard = True
             self.dirty = True
         modifiers = action.get_modifiers()
         new_tab = action.get_mouse_button() == 2 or bool(modifiers & Gdk.ModifierType.CONTROL_MASK)
-        if action.is_user_gesture() and new_tab and method.upper() == 'GET':
+        get_navigation = ((method is not None and method.upper() == 'GET')
+                          or navigation_type == WebKit.NavigationType.LINK_CLICKED)
+        if action.is_user_gesture() and new_tab and get_navigation:
             decision.ignore()
             self.window.new_tab(uri, select=bool(modifiers & Gdk.ModifierType.SHIFT_MASK))
             return True

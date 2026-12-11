@@ -8,11 +8,39 @@ from feather.core import (Settings, TabSnapshot, eviction_candidates, normalize_
 
 
 class AddressTests(unittest.TestCase):
+    def test_ql_unicode_host_is_normalized_before_webkit(self):
+        self.assertEqual(normalize_input('ql://bücher.example/a#part'),
+                         'ql://xn--bcher-kva.example/a#part')
+        self.assertEqual(normalize_input('ql://bücher.example:443/a'),
+                         'ql://xn--bcher-kva.example:443/a')
+        self.assertEqual(normalize_input('ql://bücher.example/a?#'),
+                         'ql://xn--bcher-kva.example/a?#')
+
     def test_public_host_https(self):
         self.assertEqual(normalize_input('example.com/a?q=x'), 'https://example.com/a?q=x')
 
     def test_explicit_scheme(self):
         self.assertEqual(normalize_input('http://example.com'), 'http://example.com')
+
+    def test_ql_address_remains_native(self):
+        for uri in ('ql://demo.ql/', 'ql://localhost:49444/dashboard?q=one&q=two#status',
+                    'ql://127.0.0.1:443/index.html'):
+            with self.subTest(uri=uri):
+                self.assertEqual(normalize_input(uri), uri)
+                self.assertEqual(navigation_kind(uri, from_web=True), 'web')
+                self.assertEqual(session_uri(uri), uri)
+
+    def test_ql_authority_rejects_unsafe_or_unsupported_addresses(self):
+        for uri in ('ql:///index.html', 'ql://user:secret@demo.ql/',
+                    'ql://demo.ql:0/', 'ql://demo.ql:65536/', 'ql://demo.ql:/',
+                    'ql://demo.ql:notaport/', 'ql://de mo.ql/', 'ql://demo%2Eql/',
+                    'ql://demo.ql\\evil/', 'ql://[::1]/', 'ql://-bad.ql/',
+                    'ql://demo..ql/', 'ql://demo.ql/\x7f'):
+            with self.subTest(uri=uri):
+                with self.assertRaises(ValueError):
+                    normalize_input(uri)
+                self.assertEqual(navigation_kind(uri, from_web=True), 'deny')
+                self.assertIsNone(session_uri(uri))
 
     def test_search(self):
         self.assertEqual(normalize_input('red fox & dog'), 'https://duckduckgo.com/?q=red+fox+%26+dog')

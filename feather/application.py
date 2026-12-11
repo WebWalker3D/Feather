@@ -1,5 +1,6 @@
 """Single-instance desktop application; profile I/O begins only in the primary process."""
 import sys
+from pathlib import Path
 from .engine import Engine  # Establish GI versions before importing any widgets.
 from gi.repository import Adw, Gio
 from .cli import ProfileLock, application_id, apply_modes
@@ -26,7 +27,9 @@ class BrowserApplication(Adw.Application):
                 self.lock.acquire()
             self.store = Store(None if self.options.private else self.paths.data/'browser.sqlite3')
             self.engine = Engine(self.paths.data, self.paths.cache, settings,
-                                 private=self.options.private, software=self.options.software_rendering)
+                                 private=self.options.private, software=self.options.software_rendering,
+                                 ql_config=(Path(self.options.ql_config).expanduser()
+                                            if self.options.ql_config else self.paths.settings.with_name('ql.json')))
             self.window = BrowserWindow(self, self.engine, self.store, settings,
                                          self.paths.settings, private=self.options.private)
             if restore and settings.restore_session and not self.options.fresh and not self.options.private:
@@ -68,6 +71,8 @@ class BrowserApplication(Adw.Application):
             if self.window is not None:
                 self.window.shutdown()
         finally:
+            if self.engine is not None:
+                self.engine.close()
             if self.store is not None:
                 self.store.close()
             if self.lock is not None:

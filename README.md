@@ -2,6 +2,11 @@
 
 Feather is a lightweight native browser for Fedora. Its GTK 4 and libadwaita interface uses Fedora’s WebKitGTK engine for browsing. Feather includes tab sleeping, local address suggestions, bookmarks, private windows, and an optional Kairo panel.
 
+Feather also recognizes **`ql://` addresses** for configured Quantum Content
+Server sites. Its native WebKit scheme handler uses the existing authenticated
+Quantum Leap transport and verified QLHttp client. See [Quantum Leap setup](docs/QUANTUM_LEAP.md)
+for the optional runtime, pinned-site configuration and current compatibility limits.
+
 Feather is early-stage software. Website compatibility and resource use depend on the installed WebKitGTK version and your workload. See [TEST_REPORT.md](TEST_REPORT.md) for the original build’s test results.
 
 ## Install on Fedora
@@ -48,6 +53,35 @@ The popup uses the existing local history (at most 2,000 addresses); there are
 no remote suggestions, new dependencies, or background services. Private windows
 only suggest their own temporary history. Clear browsing history also clears
 these suggestions. History must be enabled to remember new visits.
+
+## Quantum Leap browsing
+
+After installing the optional QL runtime and registering a site's existing QCS
+client profile, open it normally:
+
+```bash
+./run 'ql://demo.ql/'
+# A separate registry can be selected at startup:
+./run --ql-config /absolute/path/ql.json 'ql://demo.ql/'
+```
+
+QL pages keep their `ql://` addresses in the address bar, history, bookmarks and
+saved tabs. HTML, relative CSS/JavaScript/images, same-origin fetch requests and
+bounded form submissions use the QCS client. The security indicator identifies
+a verified Quantum Leap peer separately from a TLS certificate. Requests run
+outside the GTK thread and complete only after QLHttp verifies the response.
+
+The current QCS protocol uses explicitly pinned client/server identities.
+Feather can resolve QL names through the native **QLdns-client**, using its local
+Unix socket or bounded standard-input/output RPC mode. QLdns supplies the
+authenticated endpoint, server pin and QLH1 profile; the browser's client
+identity stays in local configuration. Explicit `client.toml` site routes also
+remain available and take precedence. QCS still needs to admit that client
+identity. This integration restricts QL resources and form/fetch
+requests to their own browser origin. HTTP cookie login compatibility,
+subresource redirects, streaming APIs and arbitrary public QL browsing are not
+claimed. Full setup, supported redirects, testing and limits are documented in
+[docs/QUANTUM_LEAP.md](docs/QUANTUM_LEAP.md).
 
 ## Resource behavior
 

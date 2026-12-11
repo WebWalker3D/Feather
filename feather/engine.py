@@ -1,4 +1,4 @@
-"""Engine setup; system WebKit retains ownership of networking and security."""
+"""Engine setup; WebKit handles web protocols, QCS handles native ql://."""
 from pathlib import Path
 import gi
 gi.require_version('Gtk', '4.0')
@@ -91,8 +91,14 @@ IMAGE_PASTE_SCRIPT = r'''
 
 class Engine:
     def __init__(self, data_dir: Path, cache_dir: Path, settings: Settings,
-                 private: bool = False, software: bool = False):
+                 private: bool = False, software: bool = False, ql_config: Path | None = None):
         self.context = WebKit.WebContext.new()
+        from .ql_transport import QLTransport
+        from .ql_scheme import QLSchemeHandler
+        # One transport per Engine also isolates normal/private windows. Config
+        # and optional QCS dependencies are loaded only when a QL site is opened.
+        self.ql_handler = QLSchemeHandler(self.context,
+            QLTransport(ql_config if ql_config is not None else data_dir/'ql.json'))
         # DOCUMENT_BROWSER retains a modest document cache rather than the larger
         # general-web-browser cache. Do not disable JIT, JavaScript, or the sandbox.
         self.context.set_cache_model(WebKit.CacheModel.DOCUMENT_BROWSER)
@@ -116,6 +122,9 @@ class Engine:
             self.settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.NEVER)
         policy = WebKit.AutoplayPolicy.DENY if settings.block_autoplay else WebKit.AutoplayPolicy.ALLOW
         self.policies = WebKit.WebsitePolicies(autoplay=policy)
+
+    def close(self):
+        self.ql_handler.close()
 
     def new_view(self, dirty_callback, related=None):
         manager = WebKit.UserContentManager.new()

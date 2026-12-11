@@ -12,6 +12,20 @@ class NavigationGuardTests(unittest.TestCase):
         guard.committed('https://example.com')
         self.assertEqual(guard.decide('file:///etc/passwd', user_gesture=True), 'deny')
 
+    def test_ql_navigation_never_grants_local_file_access(self):
+        guard = self.new_guard()
+        guard.authorize_native('ql://demo.ql/')
+        self.assertEqual(guard.decide('ql://demo.ql/'), 'web')
+        guard.committed('ql://demo.ql/')
+        self.assertEqual(guard.decide('ql://demo.ql/next'), 'web')
+        self.assertEqual(guard.decide('file:///etc/passwd', user_gesture=True), 'deny')
+
+    def test_ql_commit_revokes_previously_local_document(self):
+        guard = self.new_guard()
+        guard.committed('file:///tmp/a.html')
+        guard.committed('ql://demo.ql/')
+        self.assertEqual(guard.decide('file:///tmp/b.html', user_gesture=True), 'deny')
+
     def test_web_can_load_inline_srcdoc_frame(self):
         guard = self.new_guard()
         guard.committed('https://example.com')
@@ -76,6 +90,10 @@ class ObservedAddressTests(unittest.TestCase):
 
     def test_same_origin_spa_url_updates_after_load(self):
         self.assertEqual(self.observed('https://example.com/a', 'https://example.com/b#c'), 'https://example.com/b#c')
+
+    def test_ql_spa_update_keeps_origin_and_fragment(self):
+        self.assertEqual(self.observed('ql://demo.ql/a', 'ql://demo.ql/b#c'), 'ql://demo.ql/b#c')
+        self.assertEqual(self.observed('ql://demo.ql/a', 'ql://other.ql/b'), 'ql://demo.ql/a')
 
     def test_cross_origin_needs_load_commit(self):
         self.assertEqual(self.observed('https://example.com', 'https://elsewhere.example'), 'https://example.com')
